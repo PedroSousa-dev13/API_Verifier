@@ -29,4 +29,4 @@ Binário em `target\release\api_verifier.exe`.
 `%APPDATA%\ApiVerifier\data.db`.
 
 ## Documentação
-Vault Obsidian: `C:\Users\pedri\Desktop\Cofres\Api_Verifier`.
+A documentação do projeto é mantida localmente num vault Obsidian (fora deste repositório). Consulte o plano e o roadmap no vault para detalhes de implementação.
