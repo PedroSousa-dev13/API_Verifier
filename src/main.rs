@@ -196,7 +196,7 @@ struct ModelsResponse {
     data: Vec<ModelEntry>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ProbeStatus {
     Ok,
     Deprecated,
@@ -272,6 +272,14 @@ struct RunRecord {
 }
 
 #[derive(Clone, Debug)]
+struct AlertRecord {
+    ts: String,
+    model: String,
+    from_status: String,
+    to_status: String,
+}
+
+#[derive(Clone, Debug)]
 struct RunDetail {
     model: String,
     status: ProbeStatus,
@@ -299,6 +307,7 @@ struct ApiVerifierApp {
     rx: Option<Receiver<Msg>>,
     // filter + export
     filter_text: String,
+    status_filter: Option<ProbeStatus>,
     // settings
     concurrency: usize,
     timeout_secs: u64,
@@ -324,6 +333,8 @@ struct ApiVerifierApp {
     // history
     show_history: bool,
     show_diff: bool,
+    show_alerts: bool,
+    alerts: Vec<AlertRecord>,
     diff_run_a: Option<i64>,
     diff_run_b: Option<i64>,
     diff_details_a: Vec<RunDetail>,
@@ -358,6 +369,7 @@ impl Default for ApiVerifierApp {
             status: "Selecione um provider para começar.".to_string(),
             rx: None,
             filter_text: String::new(),
+            status_filter: None,
             concurrency,
             timeout_secs,
             retries,
@@ -375,6 +387,8 @@ impl Default for ApiVerifierApp {
             tray_hidden: false,
             show_history: false,
             show_diff: false,
+            show_alerts: false,
+            alerts: load_alerts().unwrap_or_default(),
             diff_run_a: None,
             diff_run_b: None,
             diff_details_a: vec![],
@@ -541,6 +555,22 @@ fn recently_checked(provider: &str, model: &str, hours: u64) -> bool {
         .query_row("SELECT COUNT(*) FROM probe_results WHERE run_id=?1 AND model=?2", rusqlite::params![run_id, model], |r| r.get(0))
         .unwrap_or(0);
     count > 0
+}
+
+fn load_alerts() -> rusqlite::Result<Vec<AlertRecord>> {
+    let conn = open_db()?;
+    let mut stmt = conn.prepare("SELECT ts, model, from_status, to_status FROM alerts ORDER BY id DESC LIMIT 200")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(AlertRecord {
+            ts: row.get(0)?,
+            model: row.get(1)?,
+            from_status: row.get(2)?,
+            to_status: row.get(3)?,
+        })
+    })?;
+    let mut out = vec![];
+    for r in rows { out.push(r?); }
+    Ok(out)
 }
 
 fn chrono_now() -> String {
@@ -796,22 +826,34 @@ async fn classify(resp: Result<reqwest::Response, reqwest::Error>) -> (ProbeStat
             let code = status.as_u16();
             let body_text = r.text().await.unwrap_or_default();
             if status.is_success() {
-                // validate content non-empty (reduce false positives)
-                let has_content = if body_text.contains("\"choices\"") {
-                    // OpenAI-style: check choices[0].message.content non-empty
-                    extract_openai_content(&body_text).map(|c| !c.trim().is_empty()).unwrap_or(false)
+                // validate: 200 with choices/message counts as OK.
+                // Models (e.g. reasoning) may return empty/null content or use
+                // reasoning/reasoning_content fields, so we don't require
+                // non-empty content — only that the response is well-formed.
+                let well_formed = if body_text.contains("\"choices\"") {
+                    serde_json::from_str::<serde_json::Value>(&body_text)
+                        .ok()
+                        .and_then(|v| {
+                            let choices = v.get("choices")?.as_array()?;
+                            let first = choices.first()?;
+                            Some(first.get("message").is_some())
+                        })
+                        .unwrap_or(false)
                 } else if body_text.contains("\"content\"") {
-                    // Anthropic-style: content array with text
-                    extract_anthropic_content(&body_text).map(|c| !c.trim().is_empty()).unwrap_or(false)
+                    serde_json::from_str::<serde_json::Value>(&body_text)
+                        .ok()
+                        .and_then(|v| {
+                            Some(v.get("content")?.as_array().is_some())
+                        })
+                        .unwrap_or(false)
                 } else {
-                    false
+                    // fallback: any 200 with a body
+                    !body_text.trim().is_empty()
                 };
-                if has_content {
+                if well_formed {
                     (ProbeStatus::Ok, String::new())
-                } else if body_text.contains("choices") || body_text.contains("\"content\"") {
-                    (ProbeStatus::Inconclusive, "resposta vazia".to_string())
                 } else {
-                    (ProbeStatus::ProviderError, "resposta sem conteúdo".to_string())
+                    (ProbeStatus::Inconclusive, "resposta vazia".to_string())
                 }
             } else {
                 let msg = extract_error(&body_text);
@@ -1000,6 +1042,10 @@ impl eframe::App for ApiVerifierApp {
                         self.show_diff = !self.show_diff;
                         self.runs = load_runs().unwrap_or_default();
                     }
+                    if ui.button("Alertas").clicked() {
+                        self.show_alerts = !self.show_alerts;
+                        self.alerts = load_alerts().unwrap_or_default();
+                    }
                     if ui.button(tr(self.lang, "history")).clicked() {
                         self.show_history = !self.show_history;
                         self.runs = load_runs().unwrap_or_default();
@@ -1187,6 +1233,15 @@ impl eframe::App for ApiVerifierApp {
                     if ui.button(tr(self.lang, "clear")).clicked() {
                         self.filter_text.clear();
                     }
+                    ui.label("Status:");
+                    egui::ComboBox::from_id_salt("status_filter")
+                        .selected_text(self.status_filter.map(|s| s.label()).unwrap_or("Todos"))
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_value(&mut self.status_filter, None, "Todos").clicked() {}
+                            for s in [ProbeStatus::Ok, ProbeStatus::RateLimited, ProbeStatus::Deprecated, ProbeStatus::NoPermission, ProbeStatus::Inconclusive, ProbeStatus::ProviderError] {
+                                ui.selectable_value(&mut self.status_filter, Some(s), s.label());
+                            }
+                        });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(tr(self.lang, "export_json")).clicked() {
                             if let Some(path) = rfd::FileDialog::new()
@@ -1235,10 +1290,12 @@ impl eframe::App for ApiVerifierApp {
                 });
                 ui.add_space(4.0);
                 let filter = self.filter_text.to_lowercase();
+                let status_filter = self.status_filter;
                 let filtered: Vec<&ProbeResult> = self
                     .probe_results
                     .iter()
-                    .filter(|r| filter.is_empty() || r.model.to_lowercase().contains(&filter) || r.status.label().to_lowercase().contains(&filter))
+                    .filter(|r| (filter.is_empty() || r.model.to_lowercase().contains(&filter) || r.status.label().to_lowercase().contains(&filter))
+                        && status_filter.map(|s| r.status == s).unwrap_or(true))
                     .collect();
                 egui::ScrollArea::vertical().id_salt("results_scroll").show(ui, |ui| {
                     egui::Grid::new("results_grid")
@@ -1353,6 +1410,38 @@ impl eframe::App for ApiVerifierApp {
                         });
                     } else {
                         ui.label("Selecione dois runs para comparar.");
+                    }
+                });
+        }
+
+        if self.show_alerts {
+            egui::Window::new("Alertas")
+                .open(&mut self.show_alerts)
+                .default_size([600.0, 350.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label("Mudanças de status registradas:");
+                    egui::ScrollArea::vertical().id_salt("alerts_scroll").show(ui, |ui| {
+                        egui::Grid::new("alerts_grid")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("Quando").strong());
+                                ui.label(egui::RichText::new("Modelo").strong());
+                                ui.label(egui::RichText::new("De").strong());
+                                ui.label(egui::RichText::new("Para").strong());
+                                ui.end_row();
+                                for a in &self.alerts {
+                                    ui.label(&a.ts);
+                                    ui.label(&a.model);
+                                    ui.label(&a.from_status);
+                                    ui.label(&a.to_status);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                    if self.alerts.is_empty() {
+                        ui.label("Nenhum alerta registrado.");
                     }
                 });
         }
